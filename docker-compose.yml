@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${DB_USER:-tgbot}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-tgbot}
+      POSTGRES_DB: ${DB_NAME:-tgbot}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-tgbot} -d ${DB_NAME:-tgbot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  bot:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+    # Expose internal API only when API_ENABLED=true
+    ports:
+      - "${API_PORT:-8088}:8088"
+
+volumes:
+  pgdata:
