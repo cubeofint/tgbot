@@ -2,7 +2,7 @@
 from typing import Optional
 
 import pytz
-from pydantic import Field, field_validator
+from pydantic import SecretStr, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +14,17 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    # Contest integration: separate switches for the worker and outbound posts.
+    CONTESTS_ENABLED: bool = False
+    CONTESTS_AUTO_DRAW: bool = False
+    CONTESTS_PUBLICATION_ENABLED: bool = False
+    CONTESTS_ACCOUNT_URL: str = ""
+    CONTESTS_ENDPOINT: str = ""
+    CONTESTS_TOKEN: SecretStr = SecretStr("")
+    CONTESTS_ORGANIZERS: str = ""
+    CONTESTS_SITE_FACTS: str = "age"
+    CONTESTS_STATE_PATH: str = "contest-state/private.sqlite"
 
     # Telegram
     BOT_TOKEN: str = Field(..., description="Telegram bot token")

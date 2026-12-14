@@ -10,3 +10,7 @@ logs
 .coverage
 htmlcov
 agent-transcripts
+contest-state/
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal

@@ -77,6 +77,9 @@ async def post_init(application: Application) -> None:
 
     api_runner = await start_api_server()
     application.bot_data["api_runner"] = api_runner
+    if settings.CONTESTS_ENABLED:
+        from app.contests import bootstrap
+        await bootstrap.start(application, db, settings, me.username)
 
 
 async def post_shutdown(application: Application) -> None:
@@ -90,6 +93,12 @@ async def post_shutdown(application: Application) -> None:
                 pass
 
     await stop_api_server(application.bot_data.get("api_runner"))
+    if settings.CONTESTS_ENABLED:
+        from app.contests import bootstrap
+        try:
+            await bootstrap.stop(application)
+        except Exception as exc:
+            logger.error("Contest shutdown error: %s", type(exc).__name__)
     await db.disconnect()
     logger.info("Bot shutdown complete")
 
