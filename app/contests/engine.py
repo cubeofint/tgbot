@@ -35,6 +35,9 @@ class Engine:
         self._running = set()
         self.ready = None
         self.changed = set()
+        self.sealed = set()
+        self.on_seal = None
+        self.on_uncertain_commit = None
         self.joining = Counter()
 
     async def resolve(self, code):
@@ -201,8 +204,25 @@ class Engine:
 
             if not complete():
                 return "blocked"
+            def seal():
+                # No await between the last guard and stopping evidence intake.
+                if self.on_seal:
+                    self.on_seal(run)
+                self.sealed.add(run)
+
             if self.ready:
-                saved = await self.store.save(run, actor, now, rows, result, guard=complete)
+                try:
+                    saved = await self.store.save(
+                        run, actor, now, rows, result, guard=complete,
+                        seal=seal)
+                except BaseException:
+                    if run in self.sealed:
+                        self.sealed.discard(run)
+                        if self.on_uncertain_commit:
+                            self.on_uncertain_commit(run)
+                    raise
+                if not saved and not complete():
+                    return "blocked"
             else:
                 saved = await self.store.save(run, actor, now, rows, result)
             return "finished" if saved else "skipped"

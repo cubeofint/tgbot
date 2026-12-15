@@ -16,6 +16,10 @@ async def _entries(conn, run):
     return [dict(row) for row in rows]
 
 
+class _StaleDraw(Exception):
+    """Raised inside the transaction so the provisional UPDATE rolls back."""
+
+
 class PgStore:
     def __init__(self, pool):
         self.pool = pool
@@ -94,18 +98,30 @@ class PgStore:
             "SELECT run FROM coint_v3.entries WHERE code=$1", code)
 
     async def save(self, run: int, actor: int, now: int, expected: list[dict],
-                   results: dict, *, guard=None) -> bool:
-        async with self._locked(run) as (conn, row):
-            if row is None or row["actor"] != actor or row["closed_at"] is not None:
-                return False
-            if row["paused"] or now < json.loads(row["config"])["end"]:
-                return False
-            if expected != await _entries(conn, run) or (guard and not guard()):
-                return False
-            return await conn.fetchval(
-                """UPDATE coint_v3.runs SET results=$2::text::jsonb, closed_at=$3
-                   WHERE id=$1 AND closed_at IS NULL RETURNING TRUE""",
-                run, _encode(results), now) is True
+                   results: dict, *, guard=None, seal=None) -> bool:
+        try:
+            async with self._locked(run) as (conn, row):
+                if row is None or row["actor"] != actor or row["closed_at"] is not None:
+                    return False
+                if row["paused"] or now < json.loads(row["config"])["end"]:
+                    return False
+                if expected != await _entries(conn, run) or (guard and not guard()):
+                    return False
+                updated = await conn.fetchval(
+                    """UPDATE coint_v3.runs SET results=$2::text::jsonb, closed_at=$3
+                       WHERE id=$1 AND closed_at IS NULL RETURNING TRUE""",
+                    run, _encode(results), now)
+                if updated is not True:
+                    return False
+                # UPDATE may have waited on another transaction. Do not return False
+                # inside the context: that would COMMIT the invalid snapshot.
+                if guard and not guard():
+                    raise _StaleDraw
+                if seal:
+                    seal()
+            return True
+        except _StaleDraw:
+            return False
 
     async def result(self, run: int) -> dict | None:
         data = await self.pool.fetchval(

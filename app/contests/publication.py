@@ -104,7 +104,7 @@ class Publisher:
             if not changed:
                 raise RuntimeError("No uncertain delivery")
 
-    async def publish(self, run, config, results=None, *, guard=None):
+    async def publish(self, run, config, results=None, *, guard=None, before_last=None):
         if not self.enabled:
             return []
         if guard:
@@ -140,6 +140,8 @@ class Publisher:
                     if state != "sent":
                         raise RuntimeError(f"Check delivery {part} before retrying")
             if claimed:
+                if before_last and i == len(messages):
+                    before_last()
                 send = self.bot.send_photo if "photo" in message else self.bot.send_message
                 response = await send(**message)
                 mid = _positive(response["message_id"] if isinstance(response, dict) else response.message_id)

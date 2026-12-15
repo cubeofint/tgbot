@@ -38,6 +38,10 @@ class Bridge:
         CREATE TABLE IF NOT EXISTS bindings(
           run INTEGER PRIMARY KEY, actor INTEGER NOT NULL, channel INTEGER, post INTEGER,
           discussion INTEGER, start INTEGER, end INTEGER);
+        CREATE TABLE IF NOT EXISTS sealed_runs(run INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS early_replies(
+          run INTEGER NOT NULL, post INTEGER NOT NULL, message INTEGER NOT NULL,
+          uid INTEGER NOT NULL, sent INTEGER NOT NULL, PRIMARY KEY(run,message));
         CREATE TABLE IF NOT EXISTS decisions(
           run INTEGER NOT NULL,ticket INTEGER NOT NULL,accepted INTEGER NOT NULL,
           PRIMARY KEY(run,ticket));
@@ -51,11 +55,26 @@ class Bridge:
         self.storage_error = False
         self.backlog = lambda: False
         self.engine.ready = self.ready
+        self.engine.sealed.update(r[0] for r in self.db.execute("SELECT run FROM sealed_runs"))
+        self.engine.on_seal = self.seal
+        self.engine.on_uncertain_commit = self.hold
         self.db.execute("CREATE TABLE IF NOT EXISTS delivery_gaps(run INTEGER PRIMARY KEY)")
         self.journals={}
         for rid,c,p,g,start,end in self.db.execute(
                 "SELECT run,channel,post,discussion,start,end FROM bindings WHERE post IS NOT NULL").fetchall():
             self.journals[rid]=CommentJournal(self.db,c,p,g,start,end)
+
+    def seal(self, run):
+        # Durable cutoff, including a process exit while PostgreSQL is committing.
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO sealed_runs VALUES(?)", (run,))
+
+    def hold(self, run):
+        self.storage_error = True
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO delivery_gaps VALUES(?)", (run,))
+            self.db.execute("DELETE FROM sealed_runs WHERE run=?", (run,))
+        self.storage_error = False
 
     def interrupt(self):
         # A polling interruption (including restart) may have lost evidence.
@@ -69,11 +88,20 @@ class Bridge:
         await self.authorize(actor, run)
         if await self.store.result(run) is not None or run in self.engine._running:
             return False
+        # A manual outbox reconciliation can arrive after the entry deadline.
+        bound = False
+        if self.pending(run):
+            bound = self.bind_receipt(run)
+            if not bound:
+                raise ValueError("Сначала сверь доставку анонса")
         with self.db:
-            return bool(self.db.execute("DELETE FROM delivery_gaps WHERE run=?", (run,)).rowcount)
+            reopened = self.db.execute("DELETE FROM sealed_runs WHERE run=?", (run,)).rowcount
+            cleared = self.db.execute("DELETE FROM delivery_gaps WHERE run=?", (run,)).rowcount
+        self.engine.sealed.discard(run)
+        return bool(bound or reopened or cleared)
 
     def ready(self, run, d):
-        if self.storage_error or self.now() < d["end"] + 10 or self.backlog() or self.work.joining(run, d["end"]):
+        if run in self.engine.sealed or self.storage_error or self.now() < d["end"] + 10 or self.backlog() or self.work.joining(run, d["end"]):
             return False
         if any(d.get(k, {}).get("comment") for k in ("criteria", "bonuses")) and run not in self.journals:
             return False
@@ -114,7 +142,40 @@ class Bridge:
         await self.authorize(actor,run)
         return messages
 
-    async def publish(self, run, actor, d, result=None):
+    def pending(self, run):
+        return self.db.execute("""SELECT channel,discussion,start,end FROM bindings
+            WHERE run=? AND channel IS NOT NULL AND post IS NULL""", (run,)).fetchone()
+
+    def expect_post(self, run, channel, group):
+        # Called synchronously after claiming the last outbox part, before network I/O.
+        with self.db:
+            self.db.execute("""UPDATE bindings SET channel=?,discussion=?
+                WHERE run=? AND post IS NULL""", (channel, group, run))
+            self.db.execute("DELETE FROM early_replies WHERE run=?", (run,))
+
+    def bind_receipt(self, run):
+        pending = self.pending(run)
+        if not pending:
+            return False
+        receipt = self.db.execute("""SELECT state,message_id FROM publication_queue
+            WHERE run=? AND kind='post' ORDER BY part DESC LIMIT 1""", (run,)).fetchone()
+        if not receipt or receipt[0] != "sent":
+            return False
+        channel, group, start, end = pending
+        post = receipt[1]
+        with self.db:
+            journal = CommentJournal(self.db, channel, post, group, start, end)
+            self.db.execute("""INSERT OR IGNORE INTO tg_comments
+                (channel,post,discussion,message,uid,sent)
+                SELECT ?,post,?,message,uid,sent FROM early_replies
+                WHERE run=? AND post=? AND sent>=? AND sent<?""",
+                (channel, group, run, post, start, end))
+            self.db.execute("DELETE FROM early_replies WHERE run=?", (run,))
+            self.db.execute("UPDATE bindings SET post=? WHERE run=?", (post, run))
+        self.journals[run] = journal
+        return True
+
+    async def publish(self, run, actor, d, result=None, *, before_last=None):
         target = d.get("channel_id")
 
         async def guard():
@@ -128,7 +189,7 @@ class Bridge:
             if member.status != "creator" and getattr(member, "can_post_messages", None) is not True:
                 raise PermissionError("Нет права публикации")
 
-        return await self.publisher.publish(run, d, result, guard=guard)
+        return await self.publisher.publish(run, d, result, guard=guard, before_last=before_last)
 
     async def post(self,run,actor):
         await self.authorize(actor,run)
@@ -138,33 +199,47 @@ class Bridge:
         if await self.checks.preflight(d):
             raise PermissionError("Не удалось подтвердить права на публикацию")
         comments=any(d.get(k,{}).get("comment") for k in ("criteria","bonuses"))
+        old = self.journals.get(run)
         if comments:
             channel,group=await self.checks.discussion(d["target"])
             if channel != d.get("channel_id"):
                 raise PermissionError("Канал изменился")
-            old=self.journals.get(run)
             if old and (old.key[0]!=channel or old.key[2]!=group):
                 raise ValueError("Изменилась привязка обсуждения")
-        ids=await self.publish(run,actor,d)
-        if comments and ids:
-            with self.db:
-                self.db.execute("""UPDATE bindings SET channel=?,post=?,discussion=?,start=?,end=?
-                    WHERE run=?""",(channel,ids[-1],group,d["start"],d["end"],run))
-            self.journals[run]=CommentJournal(self.db,channel,ids[-1],group,d["start"],d["end"])
+        before_last = None
+        if comments and not old:
+            before_last = lambda: self.expect_post(run, channel, group)
+        ids = await self.publish(run, actor, d, before_last=before_last)
+        if comments and ids and run not in self.journals:
+            if not self.bind_receipt(run):
+                raise RuntimeError("Не удалось подтвердить привязку поста")
         return ids
 
-    def record(self,update):
-        # Telegram send time decides eligibility, even while draining a backlog.
+    def record(self, update):
         msg = getattr(update, "message", None)
         if not getattr(msg, "reply_to_message", None):
             return False
         with self.db:
             for run, journal in self.journals.items():
-                if journal.key[2] == msg.chat.id and journal.record(update):
+                if journal.key[2] != msg.chat.id or run in self.engine.sealed:
+                    continue
+                if journal.record(update):
                     if run in self.engine._running:
                         self.engine.changed.add(run)
                     return True
-        return False
+            # Multiple publications can be in flight in the same discussion.
+            # Only the matching receipt can promote a candidate to evidence.
+            buffered = False
+            for run, channel, start, end in self.db.execute(
+                    """SELECT run,channel,start,end FROM bindings
+                       WHERE discussion=? AND post IS NULL""", (msg.chat.id,)):
+                evidence = CommentJournal.evidence(update, channel, msg.chat.id, start, end)
+                if evidence:
+                    inserted = self.db.execute(
+                        "INSERT OR IGNORE INTO early_replies VALUES(?,?,?,?,?)",
+                        (run, *evidence)).rowcount
+                    buffered |= bool(inserted)
+            return buffered
 
     async def comment(self,run,uid):
         return self.journals[run].has(uid)

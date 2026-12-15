@@ -182,11 +182,12 @@ class CommentJournal:
         db.execute("""CREATE INDEX IF NOT EXISTS tg_comments_user
                       ON tg_comments(channel,post,discussion,uid,sent)""")
 
-    def record(self, update) -> bool:
+    @staticmethod
+    def evidence(update, channel, group, start, end):
+        """Validate a direct reply without assuming Telegram acknowledged the post yet."""
         msg = getattr(update, "message", None)
         root = getattr(msg, "reply_to_message", None)
         user = getattr(msg, "from_user", None)
-        channel, post, group = self.key
         if (not root or not user or user.is_bot is not False
                 or type(user.id) is not int or user.id <= 0
                 or getattr(msg, "sender_chat", None) is not None
@@ -196,18 +197,28 @@ class CommentJournal:
                 or msg.chat.type != "supergroup"
                 or type(msg.message_id) is not int or msg.message_id <= 0
                 or getattr(root, "is_automatic_forward", None) is not True):
-            return False
-        if not _matches_origin(root, channel, post):
-            return False
+            return None
+        post = next(_values(root, "forward_from_message_id"), None)
+        if post is None:
+            post = _field(next(_values(root, "forward_origin"), None), "message_id")
+        if type(post) is not int or post <= 0 or not _matches_origin(root, channel, post):
+            return None
         if not isinstance(msg.date, datetime) or msg.date.utcoffset() is None:
-            return False
+            return None
         sent = int(msg.date.timestamp())
-        if not self.start <= sent < self.end:
+        if not start <= sent < end:
+            return None
+        return post, msg.message_id, user.id, sent
+
+    def record(self, update) -> bool:
+        channel, post, group = self.key
+        evidence = self.evidence(update, channel, group, self.start, self.end)
+        if evidence is None or evidence[0] != post:
             return False
         return self.db.execute("""INSERT INTO tg_comments
             (channel,post,discussion,message,uid,sent) VALUES(?,?,?,?,?,?)
             ON CONFLICT(discussion,message) DO NOTHING""",
-            (*self.key, msg.message_id, user.id, sent)).rowcount == 1
+            (*self.key, *evidence[1:])).rowcount == 1
 
     def has(self, uid: str) -> bool:
         return self.db.execute("""SELECT 1 FROM tg_comments WHERE

@@ -96,7 +96,7 @@ class LocalStore:
     async def entries(self, run):
         return self._entries(run)
 
-    async def save(self, run, actor, now, expected: list[dict], results: dict, *, guard=None) -> bool:
+    async def save(self, run, actor, now, expected: list[dict], results: dict, *, guard=None, seal=None) -> bool:
         # Acquire the writer lock before checking the snapshot across both tables.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -107,7 +107,11 @@ class LocalStore:
                 return False
             self.db.execute("UPDATE live_runs SET results=? WHERE run=?",
                             (json.dumps(results), run))
-            return True
+        # No await between the local commit and the cutoff. Release the SQLite
+        # writer before using the journal connection to the same file.
+        if seal:
+            seal()
+        return True
 
     async def result(self, run):
         row = self.db.execute("SELECT results FROM live_runs WHERE run=?", (run,)).fetchone()
