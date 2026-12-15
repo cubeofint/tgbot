@@ -57,7 +57,8 @@ class Runtime:
 
         application.add_error_handler(polling_error)
         self.panel=install(application,state_path,allowed,store=self.bridge.store,
-                           delivery=self.bridge.publisher.enabled,auto_draw=auto_draw)
+                           delivery=self.bridge.publisher.enabled,auto_draw=auto_draw,
+                           work=self.bridge.work)
         self.console=Console(self.bridge,self.panel)
         install_players(application,self.bridge,self.console)
         self.stop=asyncio.Event()

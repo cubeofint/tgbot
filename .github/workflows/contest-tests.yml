@@ -42,6 +42,12 @@ jobs:
           ADMIN_ID: "1"
           LOGS_CHANNEL_ID: "-10001"
           CONTESTS_TEST_PG_DSN: "postgresql://postgres:local_fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres"
+        shell: bash
         run: |
           python -B -m pytest -q -rs
           python -B -m app.contests.rehearsal
+          # Repeat with fresh processes and fresh PostgreSQL databases.
+          for attempt in 1 2 3; do
+            echo "Concurrency pass $attempt"
+            python -B -m pytest -q -rs tests/contests/test_{pr1_recheck,pg_recheck,panel_queue,receipts}.py
+          done

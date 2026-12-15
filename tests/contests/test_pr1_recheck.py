@@ -3,8 +3,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from telegram import Update, User
-from telegram.ext import Application, ExtBot, TypeHandler
+from importlib.util import find_spec
 
 from app.contests.pg_store import PgStore
 from app.contests.rehearsal import comment
@@ -78,7 +77,10 @@ class Recheck(unittest.IsolatedAsyncioTestCase):
                 status = await asyncio.wait_for(task, 2)
         await self.assert_fair(status)
 
+    @unittest.skipUnless(find_spec("telegram"), "requires python-telegram-bot")
     async def test_panel_does_not_delay_timer_or_group(self):
+        from telegram import Update, User
+        from telegram.ext import Application, ExtBot, TypeHandler
         from app.services import permissions
         from captcha import CAPTCHA_TICK
 
