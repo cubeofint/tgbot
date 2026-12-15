@@ -1,4 +1,5 @@
 """Local contest editor. No network calls, tokens, publishing or award operations."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -87,9 +88,12 @@ def preview(d):
 
 
 class Panel:
-    def __init__(self, path, now=time.time, demo=False):
+    def __init__(self, path, now=time.time, demo=False, *, store=None, delivery=False, auto_draw=False):
         self.now = now
         self.demo = demo
+        self.store = store
+        self.delivery = delivery
+        self.auto_draw = auto_draw
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -139,6 +143,68 @@ class Panel:
     def active(self, actor):
         return bool(self.db.execute("SELECT 1 FROM sessions WHERE actor=?", (actor,)).fetchone())
 
+    def expects_input(self, actor):
+        row = self.db.execute("SELECT state FROM sessions WHERE actor=?", (actor,)).fetchone()
+        return bool(row and json.loads(row[0]).get("screen") in ("input", "builder", "value", "bonusValue"))
+
+    def delivery_status(self, run, kind):
+        states = {row[0] for row in self.db.execute(
+            "SELECT state FROM publication_queue WHERE run=? AND kind=?", (run, kind))}
+        if not states:
+            return "подготовлен" if kind == "post" else "не отправлены"
+        if states == {"sent"}:
+            return "опубликован" if kind == "post" else "опубликованы"
+        if "uncertain" in states:
+            return "проверь доставку"
+        return "в очереди" if states == {"pending"} else "частичная отправка"
+
+    def live_summary(self, row, now):
+        run, d = row["id"], row["config"]
+        if row["closed_at"] is not None:
+            status = "Завершён"
+        elif row["paused"]:
+            status = "На паузе"
+        elif now < d["start"]:
+            status = "Запланирован"
+        elif now < d["end"]:
+            status = "Идёт"
+        else:
+            status = "Ожидает итогов"
+        lines = [f"№{run} · {d['title']}", f"{status} · Заявок {row['total']}",
+                 f"Анонс — {self.delivery_status(run, 'post')}"]
+        if row["winners"] is not None:
+            tickets = ", ".join(f"№{n}" for n in row["winners"])
+            lines.append("Победители по местам — " + (tickets or "нет"))
+            lines.append(f"Итоги — {self.delivery_status(run, 'results')}")
+        return "\n".join(lines)
+
+    async def dispatch_async(self, actor, role, text="", callback="", photo=None):
+        # Validate and consume the callback before I/O, without holding a SQLite transaction.
+        view = self.dispatch(actor, role, text, callback, photo)
+        if not view or "live_page" not in view:
+            return view
+        page = view["live_page"]
+        nav = []
+        if page:
+            nav.append(("Назад", f"runs.{page-1}"))
+        try:
+            async with asyncio.timeout(4):
+                items = await self.store.runs_for(actor, page)
+            now = int(self.now())
+            cards = [self.live_summary(item, now) for item in items[:6]]
+            body = "\n\n".join(cards) or "Конкурсов пока нет."
+            if len(items) > 6:
+                nav.append(("Дальше", f"runs.{page+1}"))
+        except Exception:
+            body = "Не удалось загрузить конкурсы. Проверь доступность базы и повтори запрос."
+        with self.write():
+            row = self.db.execute("SELECT state FROM sessions WHERE actor=?", (actor,)).fetchone()
+            state = json.loads(row[0]) if row else {}
+            if state.get("nonce") != view["nonce"]:
+                return {"text": STALE, "rows": []}
+            rows = ([nav] if nav else []) + [[("Обновить", f"runs.{page}")], [("Главное меню", "home")]]
+            return self.save_view(actor, state, body, rows)
+
     def dispatch(self, actor, role, text="", callback="", photo=None, private=True):
         if not private:
             return None
@@ -168,7 +234,12 @@ class Panel:
                 return {"text":"Панель закрыта. Черновики сохранены.", "rows":[]}
             if action == "home":
                 s = {"screen":"home"}
-            elif action.startswith(("runs.","run.")) or action == "launch" or (action in ("sample","trial","sprint") and self.demo) or "run" in s:
+            elif not self.demo and action.startswith("runs."):
+                page = int(action.split(".")[1])
+                state = {"screen": "live"}
+                view = self.save_view(actor, state, "Загружаю конкурсы…", [])
+                return dict(view, live_page=page, nonce=state["nonce"])
+            elif self.demo and (action.startswith(("runs.","run.")) or action in ("launch","sample","trial","sprint") or "run" in s):
                 body, rows = contests.manage(self.db,actor,s,action,int(self.now()),self.demo)
                 return self.save_view(actor,s,body,rows)
             elif action == "quick" and self.demo:
@@ -348,7 +419,10 @@ class Panel:
         drafts = [("Мои черновики","list.0")]
         if screen == "home":
             n = self.db.execute("SELECT count(*) FROM drafts WHERE actor=?", (actor,)).fetchone()[0]
-            return "COINT  ·  Управление конкурсами\n\nСоздай конкурс или продолжи заполнение черновика. Каждый шаг сохраняется автоматически.\n\nПубликация отключена.", [
+            flags = "Публикация включена." if self.delivery else "Публикация отключена."
+            if not self.demo:
+                flags += " Авторозыгрыш включён." if self.auto_draw else " Авторозыгрыш отключён."
+            return "COINT  ·  Управление конкурсами\n\nСоздай конкурс или продолжи заполнение черновика. Каждый шаг сохраняется автоматически.\n\n" + flags, [
                 [("＋ Создать конкурс","new")],[(f"Мои черновики · {n}","list.0")],
                 [("Мои конкурсы","runs.0")]] + ([[("Конструктор условий · пример","quick")],[("Демо с 12 участниками","sample")],[("Автодемо · итоги через 2 минуты","sprint")]] if self.demo else []) + [[("Выйти","exit")]]
         if screen == "list":

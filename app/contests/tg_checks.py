@@ -1,5 +1,6 @@
 """Telegram read checks and local evidence from trusted discussion updates."""
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime
 import re
 import sqlite3
@@ -54,9 +55,12 @@ class TelegramChecks:
         return result
 
     async def _admin(self, chat):
-        member = await self._member(chat, self.bot.id)
+        return await self._admin_user(chat, self.bot.id)
+
+    async def _admin_user(self, chat, user):
+        member = await self._member(chat, user)
         if member.status not in ("administrator", "creator"):
-            raise _RightsError("Боту нужны права администратора")
+            raise _RightsError("Нужны права администратора")
         return member
 
     async def membership(self, group: str, uid: str) -> bool:
@@ -119,6 +123,47 @@ def _problem(exc):
     return f"проверка недоступна ({type(exc).__name__})"
 
 
+def _field(obj, key):
+    return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+
+def _values(msg, key):
+    # PTB 20.7 stores fields it does not yet know in api_kwargs.
+    for source in (msg, getattr(msg, "api_kwargs", None)):
+        value = _field(source, key)
+        if value is not None:
+            yield value
+
+
+def _forwarded(msg):
+    keys = ("forward_origin", "forward_date", "forward_from", "forward_from_chat",
+            "forward_from_message_id", "forward_sender_name", "forward_signature")
+    return (getattr(msg, "is_automatic_forward", False)
+            or any(value is not None for key in keys for value in _values(msg, key)))
+
+
+def _matches_origin(root, channel, post):
+    """Require every supplied representation to identify the same channel post."""
+    def valid_chat(chat):
+        cid = _field(chat, "id")
+        return _field(chat, "type") == "channel" and type(cid) is int and cid == channel
+
+    def valid_post(mid):
+        return type(mid) is int and mid == post
+
+    matched = False
+    for origin in _values(root, "forward_origin"):
+        if (_field(origin, "type") != "channel" or not valid_chat(_field(origin, "chat"))
+                or not valid_post(_field(origin, "message_id"))):
+            return False
+        matched = True
+    chats = list(_values(root, "forward_from_chat"))
+    posts = list(_values(root, "forward_from_message_id"))
+    if chats or posts:
+        return bool(chats and posts) and all(map(valid_chat, chats)) and all(map(valid_post, posts))
+    return matched
+
+
 class CommentJournal:
     """Direct replies only. The caller owns the SQLite transaction."""
     def __init__(self, db: sqlite3.Connection, channel_id: int, post_id: int,
@@ -145,21 +190,14 @@ class CommentJournal:
         if (not root or not user or user.is_bot is not False
                 or type(user.id) is not int or user.id <= 0
                 or getattr(msg, "sender_chat", None) is not None
-                or getattr(msg, "forward_date", None) or getattr(msg, "forward_origin", None)
+                or _forwarded(msg)
                 or not (getattr(msg, "text", None) or "").strip()
                 or msg.chat.id != group or root.chat.id != group
                 or msg.chat.type != "supergroup"
                 or type(msg.message_id) is not int or msg.message_id <= 0
                 or getattr(root, "is_automatic_forward", None) is not True):
             return False
-        origin = getattr(root, "forward_origin", None)
-        if origin is not None:
-            source = getattr(origin, "chat", None)
-            original = getattr(origin, "message_id", None)
-        else:
-            source = getattr(root, "forward_from_chat", None)
-            original = getattr(root, "forward_from_message_id", None)
-        if not source or source.type != "channel" or source.id != channel or original != post:
+        if not _matches_origin(root, channel, post):
             return False
         if not isinstance(msg.date, datetime) or msg.date.utcoffset() is None:
             return False

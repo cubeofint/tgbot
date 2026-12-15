@@ -49,6 +49,18 @@ class PgStore:
     async def entries(self, run: int) -> list[dict]:
         return await _entries(self.pool, run)
 
+    async def runs_for(self, actor: int, page: int, size: int = 6) -> list[dict]:
+        """One snapshot, with a lookahead row. Never load the per-player results."""
+        rows = await self.pool.fetch(
+            """SELECT r.id, r.paused, r.closed_at, r.config::text AS config,
+                      r.results->>'winners' AS winners,
+                      (SELECT COUNT(*) FROM coint_v3.entries e WHERE e.run=r.id) AS total
+               FROM coint_v3.runs r WHERE r.actor=$1
+               ORDER BY r.id DESC LIMIT $2 OFFSET $3""", actor, size + 1, page * size)
+        return [dict(row, config=json.loads(row["config"]),
+                     winners=json.loads(row["winners"]) if row["closed_at"] is not None else None)
+                for row in rows]
+
     async def register(self, run: int, uid: str, player: str, now: int,
                        code: str | None = None) -> int | str:
         async with self._locked(run) as (conn, row):
@@ -82,13 +94,13 @@ class PgStore:
             "SELECT run FROM coint_v3.entries WHERE code=$1", code)
 
     async def save(self, run: int, actor: int, now: int, expected: list[dict],
-                   results: dict) -> bool:
+                   results: dict, *, guard=None) -> bool:
         async with self._locked(run) as (conn, row):
             if row is None or row["actor"] != actor or row["closed_at"] is not None:
                 return False
             if row["paused"] or now < json.loads(row["config"])["end"]:
                 return False
-            if expected != await _entries(conn, run):
+            if expected != await _entries(conn, run) or (guard and not guard()):
                 return False
             return await conn.fetchval(
                 """UPDATE coint_v3.runs SET results=$2::text::jsonb, closed_at=$3

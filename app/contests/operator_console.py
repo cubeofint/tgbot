@@ -3,6 +3,7 @@ import re
 import secrets
 import time
 from app.contests.bridge import read_draft
+from app.contests import tickets
 
 
 class Console:
@@ -10,9 +11,9 @@ class Console:
         self.b,self.panel=bridge,panel
         self.confirmations={}
 
-    def confirm(self,actor,verb,run):
+    def confirm(self,actor,verb,run,channel=None):
         token=secrets.token_urlsafe(12)
-        self.confirmations[actor]=(token,verb,run,time.monotonic()+120)
+        self.confirmations[actor]=(token,verb,run,time.monotonic()+120,channel)
         return f"\n\nДля подтверждения в течение 2 минут отправь /co_confirm {token}"
 
     async def handle(self,update):
@@ -29,41 +30,49 @@ class Console:
                 return ("Подготовить подтверждённый черновик — /co_prepare НОМЕР\n"
                         "Предпросмотр поста — /co_post НОМЕР\n"
                         "Подвести итоги после срока — /co_finish НОМЕР\n"
+                        "Подтвердить полноту данных после перерыва — /co_review НОМЕР\n"
                         "Предпросмотр итогов — /co_results НОМЕР\n"
                         "Остановить или продолжить — /co_pause НОМЕР или /co_resume НОМЕР\n"
                         "Билеты — /co_tickets НОМЕР СТРАНИЦА\n"
+                        "Карточка участника — /co_ticket НОМЕР БИЛЕТ\n"
                         "Решение по билету — /co_approve, /co_reject, /co_exclude или /co_restore, затем номер конкурса и билета.")
             if text.startswith("/co_confirm "):
                 item=self.confirmations.pop(actor,None)
                 if not item or item[3]<time.monotonic() or text[12:]!=item[0]:
                     return "Подтверждение недействительно. Запроси новый предпросмотр."
-                _,verb,run,_=item
+                _,verb,run,_,channel=item
                 await self.b.authorize(actor,run)
                 if verb=="finish":
                     outcome=await self.b.finish(run,actor)
                     return {"finished":"Итоги сохранены.","busy":"Проверка уже идёт.",
-                            "blocked":"Ожидается проверка. Проверь доступность сервисов и ручные решения.",
+                            "blocked":f"Итоги отложены. Проверь доступность сервисов и ручные решения. После перерыва в доставке сначала проверь полноту данных, затем подтверди её командой /co_review {run}.",
                             "skipped":"Розыгрыш не выполнен. Проверь срок, паузу и сохранённые результаты."}[outcome]
+                if not channel or (await self.b.store.load(run)).get("channel_id") != channel:
+                    return "Адресат изменился. Проверь канал и подготовь новый конкурс."
                 ids=await (self.b.post(run,actor) if verb=="post" else self.b.results(run,actor,publish=True))
                 return "Публикация подтверждена." if ids else "Отправка отключена."
-            match=re.fullmatch(r"/co_(prepare|post|finish|results|pause|resume|tickets|approve|reject|exclude|restore) ([1-9]\d{0,17})(?: ([1-9]\d{0,7}))?",text)
+            match=re.fullmatch(r"/co_(prepare|post|finish|review|results|pause|resume|tickets?|approve|reject|exclude|restore) ([1-9]\d{0,17})(?: ([1-9]\d{0,7}))?",text)
             if not match:
                 return "Проверь команду через /co_help."
             verb,raw,number=match.groups()
             run=int(raw)
-            if bool(number)!=(verb in {"tickets","approve","reject","exclude","restore"}):
+            if bool(number)!=(verb in {"ticket","tickets","approve","reject","exclude","restore"}):
                 return "Проверь параметры через /co_help."
             if verb=="prepare":
                 d=read_draft(self.panel,actor,run)
                 await self.b.stage(run,actor,d)
                 return f"Конкурс №{run} подготовлен. Расписание и правила зафиксированы. Пост не отправлен.\n/co_post {run}"
             await self.b.authorize(actor,run)
+            if verb=="review":
+                cleared=await self.b.review(run,actor)
+                return ("Полнота данных подтверждена. Блокировка снята." if cleared
+                        else "Статус проверки не изменён.")
             if verb in ("post","results"):
                 from app.contests.publication import preview_post
                 d=await self.b.store.load(run)
                 parts=(preview_post(run,d,self.b.username) if verb=="post" else await self.b.results(run,actor))
                 preview="\n".join(p.get("text") or p.get("caption") or "[Фото]" for p in parts)
-                footer=(self.confirm(actor,verb,run) if self.b.publisher.enabled else "\n\nОтправка отключена.")
+                footer=(self.confirm(actor,verb,run,d.get("channel_id")) if self.b.publisher.enabled else "\n\nОтправка отключена.")
                 return f"Канал {d['target']} · конкурс №{run}\n\n"+preview+footer
             if verb=="finish":
                 return f"Зафиксировать итоги конкурса №{run}?"+self.confirm(actor,verb,run)
@@ -71,20 +80,14 @@ class Console:
                 ok=await self.b.store.pause(run,actor,verb=="pause")
                 return "Статус изменён." if ok else "Статус не изменён."
             ticket=int(number)
-            if verb=="tickets":
-                rows=await self.b.store.entries(run)
-                result=await self.b.store.result(run)
-                lines=[]
-                for e in rows[(ticket-1)*15:ticket*15]:
-                    n=e["ticket"]
-                    label="исключён" if e["excluded"] else "в списке"
-                    if result:
-                        from app.contests.verification import LABELS
-                        detail=result["details"][str(n)]
-                        label=f"{LABELS[detail['reason']]} · шансов {detail['weight']}"
-                    lines.append(f"№{n} · {label}")
-                return "\n".join(lines) or "На этой странице нет билетов."
+            if verb in ("tickets","ticket"):
+                return await tickets.review(self.b,actor,run,ticket,card=verb=="ticket")
+            if await self.b.store.result(run) is not None:
+                return "Итоги уже сохранены. Изменять билеты нельзя."
             if verb in ("approve","reject"):
+                from app.contests.rules import manual
+                if not manual(await self.b.store.load(run)):
+                    return "В этом конкурсе ручная проверка не предусмотрена."
                 await self.b.decide(run,actor,ticket,verb=="approve")
                 return "Решение сохранено."
             ok=await self.b.store.exclude(run,actor,ticket,verb=="exclude")

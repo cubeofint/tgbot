@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     CONTESTS_ENDPOINT: str = ""
     CONTESTS_TOKEN: SecretStr = SecretStr("")
     CONTESTS_ORGANIZERS: str = ""
+    CONTESTS_ALLOWED_CHANNEL_IDS: str = ""
+    CONTESTS_CHANNEL_ORGANIZERS: str = ""
     CONTESTS_SITE_FACTS: str = "age"
     CONTESTS_STATE_PATH: str = "contest-state/private.sqlite"
 

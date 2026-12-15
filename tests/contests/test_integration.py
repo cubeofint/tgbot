@@ -31,7 +31,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         async def operator(uid):
             return "owner" if uid in (1,2) else None
         self.b=Bridge(path,self.store,self.client,self.bot,"example_contest_bot",
-                      "https://example.invalid/profile",operator,now=lambda:self.clock,delivery=True)
+                      "https://example.invalid/profile",operator,now=lambda:self.clock,delivery=True,channels={-100:{1}})
         self.addCleanup(self.b.close)
         self.console=Console(self.b,self.panel)
         with self.panel.write():
@@ -50,7 +50,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("недействительно",await send(confirm))
         self.assertEqual(len(self.bot.posts),1)
         await self.b.players.handle(event(101,"/start co_1"))
-        self.clock=200
+        self.clock=211
         preview=await send("/co_finish 1")
         self.assertIn("сохранены",await send("/co_confirm "+preview.split()[-1]))
         result=await send("/co_results 1")
@@ -83,7 +83,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.b.engine.join(1,"103",one["code"])
         self.bot.left.add(102)
         self.assertTrue(self.b.record(comment(101,ids[0],100)))
-        self.clock=200
+        self.clock=211
         results=await asyncio.gather(self.b.finish(1,1),self.b.engine.tick())
         r=await self.store.result(1)
         self.assertEqual(r["details"]["1"]["weight"],4)
@@ -96,7 +96,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.b.stage(1,1,self.config)
         await self.b.post(1,1)
         await self.b.engine.join(1,"101")
-        self.clock=200
+        self.clock=211
         self.site.facts.pop("hours")
         self.assertEqual(await self.b.finish(1,1),"blocked")
         self.assertIsNone(await self.store.result(1))
@@ -109,7 +109,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.b.stage(1,1,cfg)
         await self.b.post(1,1)
         await self.b.engine.join(1,"101")
-        self.clock=200
+        self.clock=211
         self.assertEqual(await self.b.finish(1,1),"blocked")
         await self.b.decide(1,1,1,False)
         self.assertEqual(await self.b.finish(1,1),"finished")
@@ -122,7 +122,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.b.stage(1,1,self.config)
         await self.b.post(1,1)
         self.assertEqual((await self.b.engine.join(1,"101"))["status"],"registered")
-        self.clock=200
+        self.clock=211
         self.assertEqual(await self.b.engine.tick(),{1:"finished"})
         self.assertEqual((await self.b.store.result(1))["winners"],[1])
 

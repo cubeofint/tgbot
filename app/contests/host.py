@@ -30,7 +30,7 @@ class TelegramAdapter:
 
 class Runtime:
     def __init__(self,application,pool,session,state_path,username,account_url,
-                 endpoint,secret,organizers=(),*,allow_delivery=False):
+                 endpoint,secret,organizers=(),*,allow_delivery=False,auto_draw=False,channels=None):
         from app.db import db
         from app.repositories import roles
         from app.services.permissions import is_bot_owner
@@ -47,8 +47,17 @@ class Runtime:
 
         client=CointClient(endpoint,secret,partial(http_post,session))
         self.bridge=Bridge(state_path,PgStore(pool),client,TelegramAdapter(application.bot),
-                           username,account_url,resolve,delivery=allow_delivery)
-        self.panel=install(application,state_path,allowed)
+                           username,account_url,resolve,delivery=allow_delivery,channels=channels)
+        self.bridge.backlog = lambda: not application.update_queue.empty()
+        self.bridge.interrupt()
+
+        async def polling_error(update, context):
+            if update is None:
+                self.bridge.interrupt()
+
+        application.add_error_handler(polling_error)
+        self.panel=install(application,state_path,allowed,store=self.bridge.store,
+                           delivery=self.bridge.publisher.enabled,auto_draw=auto_draw)
         self.console=Console(self.bridge,self.panel)
         install_players(application,self.bridge,self.console)
         self.stop=asyncio.Event()
@@ -62,7 +71,9 @@ class Runtime:
         self.stop.set()
         try:
             if self.task is not None:
-                await self.task
+                self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+            await self.bridge.work.shutdown()
         finally:
             self.bridge.close()
             self.panel.close()

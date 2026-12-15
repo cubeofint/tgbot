@@ -26,7 +26,10 @@ def _messages(config, text, photo="", button=None):
     target = config["target"]
     if not re.fullmatch(r"@[a-zA-Z][a-zA-Z0-9_]{4,31}", target):
         raise ValueError("Invalid public target")
-    base = dict(chat_id=target, parse_mode=None)
+    channel = config.get("channel_id", target)
+    if "channel_id" in config and (type(channel) is not int or channel >= 0):
+        raise ValueError("Invalid channel id")
+    base = dict(chat_id=channel, parse_mode=None)
     if _size(text) > 4096:
         raise ValueError("Post exceeds 4096 UTF-16 units")
     if photo and not re.fullmatch(r"[a-zA-Z0-9_-]{1,512}", photo):
@@ -101,9 +104,11 @@ class Publisher:
             if not changed:
                 raise RuntimeError("No uncertain delivery")
 
-    async def publish(self, run, config, results=None):
+    async def publish(self, run, config, results=None, *, guard=None):
         if not self.enabled:
             return []
+        if guard:
+            await guard()
         if results is None:
             kind, messages = "post", preview_post(run, config, self.bot_username)
         else:
@@ -122,6 +127,8 @@ class Publisher:
                 raise RuntimeError("Publication content changed")
         ids = []
         for i, message in enumerate(messages, 1):
+            if i > 1 and guard:
+                await guard()
             part = (*key, i)
             # Commit the reservation before any I/O. A crash requires human review.
             with self.db:

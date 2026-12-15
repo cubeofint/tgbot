@@ -1,4 +1,5 @@
 """Optional adapter for cubeofint/tgbot. Not registered or run automatically."""
+import asyncio
 from app.contests.panel import Panel, STALE
 
 
@@ -17,16 +18,27 @@ async def route(panel, update, resolve_role, keyboard):
         if not data or not data.startswith("cp:"):
             return False
     elif text.lower() not in ("панель","/panel"):
-        if not panel.active(user.id) or text.startswith("/") and text.lower() != "/cancel":
+        if text.lower() == "/cancel":
+            if not panel.active(user.id):
+                return False
+        elif text.startswith("/") or not panel.expects_input(user.id):
             return False
         if not text and not photo:
             return False
-    role = await resolve_role(user.id)
-    view = panel.dispatch(user.id,role,text,data,photo)
+    if query:
+        try:
+            await asyncio.wait_for(query.answer(), 2)
+        except Exception:
+            # A stale callback can still be handled by the nonce check.
+            pass
+    try:
+        role = await asyncio.wait_for(resolve_role(user.id), 3)
+    except Exception:
+        await message.reply_text("Не удалось проверить доступ к панели. Попробуй позже.")
+        return True
+    view = await panel.dispatch_async(user.id,role,text,data,photo)
     if not view:
         return False
-    if query:
-        await query.answer()
     if view["text"] == STALE:
         await message.reply_text(STALE + " Команда /panel.")
         return True
@@ -40,14 +52,14 @@ async def route(panel, update, resolve_role, keyboard):
     return True
 
 
-def install(application, path, organizers=()):
+def install(application, path, organizers=(), *, store=None, delivery=False, auto_draw=False):
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
     from telegram.ext import ApplicationHandlerStop, TypeHandler
     from app.db import db
     from app.repositories import roles
     from app.services.permissions import is_bot_owner
 
-    panel = Panel(path)
+    panel = Panel(path, store=store, delivery=delivery, auto_draw=auto_draw)
     allowed = frozenset(organizers)
 
     async def resolve(uid):

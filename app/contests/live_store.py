@@ -96,14 +96,14 @@ class LocalStore:
     async def entries(self, run):
         return self._entries(run)
 
-    async def save(self, run, actor, now, expected: list[dict], results: dict) -> bool:
+    async def save(self, run, actor, now, expected: list[dict], results: dict, *, guard=None) -> bool:
         # Acquire the writer lock before checking the snapshot across both tables.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self._active(run)
             if not row or actor != row["actor"] or now < json.loads(row["config"])["end"]:
                 return False
-            if self._entries(run) != expected:
+            if self._entries(run) != expected or (guard and not guard()):
                 return False
             self.db.execute("UPDATE live_runs SET results=? WHERE run=?",
                             (json.dumps(results), run))

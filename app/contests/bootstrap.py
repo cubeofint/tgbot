@@ -8,6 +8,20 @@ log = logging.getLogger(__name__)
 KEY = "coint_contests_runtime"
 
 
+def channel_access(settings):
+    # Both the channel allowlist and explicit channel:user pairs are required.
+    channels = {int(x): set() for x in getattr(settings, "CONTESTS_ALLOWED_CHANNEL_IDS", "").split(",") if x.strip()}
+    if any(not -(2**63) < n < 0 for n in channels):
+        raise ValueError("Invalid channel")
+    for pair in getattr(settings, "CONTESTS_CHANNEL_ORGANIZERS", "").split(","):
+        if pair.strip():
+            channel, actor = map(int, pair.split(":"))
+            if channel not in channels or not 0 < actor < 2**63:
+                raise ValueError("Invalid channel assignment")
+            channels[channel].add(actor)
+    return channels
+
+
 def _https(url):
     p = urlsplit(url)
     if p.scheme != "https" or not p.hostname or p.username is not None or p.fragment or p.query:
@@ -37,7 +51,8 @@ async def start(application, db, settings, username):
         session = ClientSession(timeout=ClientTimeout(total=7),trust_env=False)
         runtime = Runtime(application,db.pool,session,str(path),username,
                           settings.CONTESTS_ACCOUNT_URL,settings.CONTESTS_ENDPOINT,
-                          token,organizers,allow_delivery=settings.CONTESTS_PUBLICATION_ENABLED)
+                          token,organizers,allow_delivery=settings.CONTESTS_PUBLICATION_ENABLED,
+                          auto_draw=settings.CONTESTS_AUTO_DRAW,channels=channel_access(settings))
         runtime.bridge.site_facts = frozenset(x.strip() for x in settings.CONTESTS_SITE_FACTS.split(",") if x.strip())
         application.bot_data[KEY] = runtime,session
         if settings.CONTESTS_AUTO_DRAW:

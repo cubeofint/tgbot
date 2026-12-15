@@ -2,6 +2,7 @@ import sys
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
+from app.contests.work import Work
 from app.contests.bridge import install_players, http_post
 from app.contests.rehearsal import event
 
@@ -16,7 +17,7 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
         ext=NS(ApplicationHandlerStop=Stop,TypeHandler=lambda _,handler:handler)
         bot=NS(send_message=AsyncMock())
         app=Mock()
-        bridge=NS(record=Mock(),players=NS(handle=AsyncMock(return_value=None)))
+        bridge=NS(work=Work(),now=lambda:100,record=Mock(),players=NS(handle=AsyncMock(return_value=None)))
         with patch.dict(sys.modules,{"telegram":tg,"telegram.ext":ext}):
             install_players(app,bridge)
         handler=app.add_handler.call_args.args[0]
@@ -27,12 +28,16 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
         bridge.record.assert_called_once_with(update)
         bridge.players.handle.assert_not_awaited()
         update.effective_chat=NS(type="private",id=5)
+        update.to_dict=lambda:event(5,"/start")
         await handler(update,NS(bot=bot))
         bot.send_message.assert_not_awaited()
         bridge.players.handle.return_value={"chat_id":5,"text":"ok","reply_markup":{"inline_keyboard":[]}}
         update.callback_query=NS(answer=AsyncMock())
+        update.to_dict=lambda:{"callback_query":{"data":"co:retry:co_1"}}
         with self.assertRaises(Stop):
             await handler(update,NS(bot=bot))
+        import asyncio
+        await asyncio.gather(*bridge.work.active.values(),*bridge.work.notices)
         update.callback_query.answer.assert_awaited_once()
         bot.send_message.assert_awaited_once()
 

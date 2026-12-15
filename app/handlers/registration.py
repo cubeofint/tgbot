@@ -82,6 +82,13 @@ async def post_init(application: Application) -> None:
         await bootstrap.start(application, db, settings, me.username)
 
 
+async def post_stop(application: Application) -> None:
+    # PTB still owns a usable Telegram client here. post_shutdown is a fallback.
+    if settings.CONTESTS_ENABLED:
+        from app.contests import bootstrap
+        await bootstrap.stop(application)
+
+
 async def post_shutdown(application: Application) -> None:
     for key in ("captcha_tick_task", "minecraft_monitor_task"):
         task = application.bot_data.get(key)

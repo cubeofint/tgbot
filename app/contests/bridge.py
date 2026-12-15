@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 
+from app.contests.work import Work
 from app.contests.engine import Engine, validate
 from app.contests.player import PlayerRouter
 from app.contests.publication import Publisher, preview_post, preview_results
@@ -30,7 +31,7 @@ def read_draft(panel,actor,draft):
 
 
 class Bridge:
-    def __init__(self,path,store,coint,bot,username,account_url,role,*,now=time.time,delivery=False):
+    def __init__(self,path,store,coint,bot,username,account_url,role,*,now=time.time,delivery=False,channels=None):
         self.store,self.now,self.role,self.username=store,now,role,username
         self.db=sqlite3.connect(path)
         self.db.executescript("""
@@ -41,14 +42,42 @@ class Bridge:
           run INTEGER NOT NULL,ticket INTEGER NOT NULL,accepted INTEGER NOT NULL,
           PRIMARY KEY(run,ticket));
         """)
+        self.channels = channels or {}
         self.publisher=Publisher(path,bot,username,enabled=delivery)
         self.checks=TelegramChecks(bot)
         self.engine=Engine(store,coint,self.checks,now=now,comment=self.comment,approval=self.approval)
         self.players=PlayerRouter(self.engine,account_url,username)
+        self.work = Work()
+        self.storage_error = False
+        self.backlog = lambda: False
+        self.engine.ready = self.ready
+        self.db.execute("CREATE TABLE IF NOT EXISTS delivery_gaps(run INTEGER PRIMARY KEY)")
         self.journals={}
         for rid,c,p,g,start,end in self.db.execute(
                 "SELECT run,channel,post,discussion,start,end FROM bindings WHERE post IS NOT NULL").fetchall():
             self.journals[rid]=CommentJournal(self.db,c,p,g,start,end)
+
+    def interrupt(self):
+        # A polling interruption (including restart) may have lost evidence.
+        self.storage_error = True
+        with self.db:
+            self.db.execute("""INSERT OR IGNORE INTO delivery_gaps
+                SELECT run FROM bindings WHERE start IS NOT NULL AND start<=?""", (self.now(),))
+        self.storage_error = False
+
+    async def review(self, run, actor):
+        await self.authorize(actor, run)
+        if await self.store.result(run) is not None or run in self.engine._running:
+            return False
+        with self.db:
+            return bool(self.db.execute("DELETE FROM delivery_gaps WHERE run=?", (run,)).rowcount)
+
+    def ready(self, run, d):
+        if self.storage_error or self.now() < d["end"] + 10 or self.backlog() or self.work.joining(run, d["end"]):
+            return False
+        if any(d.get(k, {}).get("comment") for k in ("criteria", "bonuses")) and run not in self.journals:
+            return False
+        return not self.db.execute("SELECT 1 FROM delivery_gaps WHERE run=?", (run,)).fetchone()
 
     def close(self):
         self.publisher.close()
@@ -77,11 +106,29 @@ class Bridge:
         issues=await self.checks.preflight(d)
         if issues:
             raise ValueError("\n".join(issues))
+        channel = await self.checks._channel(d["target"])
+        d = dict(d, channel_id=channel.id)
         await self.store.create(run,actor,d)
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO bindings(run,actor) VALUES(?,?)",(run,actor))
+            self.db.execute("INSERT OR IGNORE INTO bindings(run,actor,start,end) VALUES(?,?,?,?)",(run,actor,d["start"],d["end"]))
         await self.authorize(actor,run)
         return messages
+
+    async def publish(self, run, actor, d, result=None):
+        target = d.get("channel_id")
+
+        async def guard():
+            await self.authorize(actor, run)
+            if type(target) is not int or actor not in self.channels.get(target, ()):
+                raise PermissionError("Канал не назначен организатору")
+            channel = await self.checks._channel(d["target"])
+            if channel.id != target:
+                raise PermissionError("Канал изменился")
+            member = await self.checks._admin_user(target, actor)
+            if member.status != "creator" and getattr(member, "can_post_messages", None) is not True:
+                raise PermissionError("Нет права публикации")
+
+        return await self.publisher.publish(run, d, result, guard=guard)
 
     async def post(self,run,actor):
         await self.authorize(actor,run)
@@ -93,10 +140,12 @@ class Bridge:
         comments=any(d.get(k,{}).get("comment") for k in ("criteria","bonuses"))
         if comments:
             channel,group=await self.checks.discussion(d["target"])
+            if channel != d.get("channel_id"):
+                raise PermissionError("Канал изменился")
             old=self.journals.get(run)
             if old and (old.key[0]!=channel or old.key[2]!=group):
                 raise ValueError("Изменилась привязка обсуждения")
-        ids=await self.publisher.publish(run,d)
+        ids=await self.publish(run,actor,d)
         if comments and ids:
             with self.db:
                 self.db.execute("""UPDATE bindings SET channel=?,post=?,discussion=?,start=?,end=?
@@ -105,9 +154,17 @@ class Bridge:
         return ids
 
     def record(self,update):
+        # Telegram send time decides eligibility, even while draining a backlog.
+        msg = getattr(update, "message", None)
+        if not getattr(msg, "reply_to_message", None):
+            return False
         with self.db:
-            return any(j.record(update) for j in self.journals.values()
-                       if j.start <= self.now() < j.end)
+            for run, journal in self.journals.items():
+                if journal.key[2] == msg.chat.id and journal.record(update):
+                    if run in self.engine._running:
+                        self.engine.changed.add(run)
+                    return True
+        return False
 
     async def comment(self,run,uid):
         return self.journals[run].has(uid)
@@ -116,7 +173,7 @@ class Bridge:
         await self.authorize(actor,run)
         if type(accepted) is not bool or not any(e["ticket"]==ticket for e in await self.store.entries(run)):
             raise ValueError("Проверь номер билета и решение")
-        if run in self.engine._running or await self.store.result(run) is not None:
+        if await self.store.result(run) is not None or run in self.engine._running:
             raise ValueError("Проверка уже закрыта")
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO decisions VALUES(?,?,?)",(run,ticket,int(accepted)))
@@ -136,7 +193,7 @@ class Bridge:
             raise ValueError("Пока нет итогов")
         d=await self.store.load(run)
         if publish:
-            return await self.publisher.publish(run,d,result)
+            return await self.publish(run,actor,d,result)
         return preview_results(run,d,result)
 
     async def loop(self,stop,interval=60):
@@ -163,28 +220,67 @@ def install_players(application,bridge,console=None):
         if not chat:
             return
         if chat.type=="supergroup":
-            bridge.record(update)
+            try:
+                bridge.record(update)
+            except Exception:
+                # A failed evidence write must not consume a moderation event.
+                try:
+                    bridge.interrupt()
+                except sqlite3.Error:
+                    bridge.storage_error = True
             return
         if chat.type!="private":
             return
-        data=update.to_dict()
-        if console is not None:
-            text=await console.handle(data)
-            if text is not None:
-                for pos in range(0,len(text),2000):
-                    await context.bot.send_message(chat_id=chat.id,text=text[pos:pos+2000],parse_mode=None)
-                raise ApplicationHandlerStop
-        try:
-            reply=await bridge.players.handle(data)
-        except Exception:
-            reply={"chat_id":chat.id,"text":"Проверка временно недоступна. Попробуй позже."}
-        if reply is None:
+        data = update.to_dict()
+        query = update.callback_query
+        event = data.get("callback_query" if query else "message") or {}
+        value = event.get("data" if query else "text")
+        if not isinstance(value, str):
             return
-        if update.callback_query:
-            await update.callback_query.answer()
-        if reply.get("reply_markup"):
-            reply["reply_markup"]=InlineKeyboardMarkup.de_json(reply["reply_markup"],context.bot)
-        await context.bot.send_message(**reply,parse_mode=None)
+        from app.contests.player import _START, _RETRY, _TICKET
+        join = (_RETRY if query else _START).fullmatch(value)
+        operator = not query and console is not None and value.startswith("/co_")
+        if not (join or operator or (query and _TICKET.fullmatch(value))
+                or (not query and value == "/link")):
+            return
+
+        async def send(text):
+            await context.bot.send_message(chat_id=chat.id, text=text, parse_mode=None)
+
+        async def job():
+            try:
+                async with asyncio.timeout(300 if operator else 45):
+                    if operator:
+                        text = await console.handle(data)
+                        if text:
+                            for pos in range(0, len(text), 2000):
+                                await send(text[pos:pos+2000])
+                        return
+                    reply = await bridge.players.handle(data)
+                    if reply:
+                        if reply.get("reply_markup"):
+                            reply["reply_markup"] = InlineKeyboardMarkup.de_json(
+                                reply["reply_markup"], context.bot)
+                        await context.bot.send_message(**reply, parse_mode=None)
+            except Exception:
+                async with asyncio.timeout(5):
+                    await send("Не удалось подтвердить действие. Проверь состояние перед повтором.")
+
+        run = None
+        if join:
+            run = 0 if join[1].startswith("co_ref_") else int(join[1][3:])
+        when = bridge.now()
+        if join and not query:
+            date = getattr(getattr(update, "message", None), "date", None)
+            if date is not None:
+                when = date.timestamp()
+        state = bridge.work.submit(chat.id, join[1] if join else value, when, job, run=run)
+        notice = {"duplicate": "Проверка уже идёт.",
+                  "full": "Очередь заполнена. Повтори попытку позже."}.get(state)
+        if query:
+            bridge.work.notice(lambda: query.answer(notice) if notice else query.answer())
+        elif notice:
+            bridge.work.notice(lambda: send(notice))
         raise ApplicationHandlerStop
 
     application.add_handler(TypeHandler(Update,handle),group=-3)

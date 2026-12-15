@@ -20,7 +20,7 @@ class FixtureBot:
         self.admin=True
 
     async def get_chat_member(self,*,chat_id,user_id):
-        admin=user_id==self.id and self.admin
+        admin=user_id in (1,self.id) and self.admin
         state="administrator" if admin else "left" if user_id in self.left else "member"
         return NS(user=NS(id=user_id),status=state,can_post_messages=admin)
 
@@ -99,7 +99,7 @@ async def rehearse(config=None):
         store=LocalStore(path)
         client=CointClient("https://example.invalid/lookup","fixture",site.post)
         bridge=Bridge(path,store,client,bot,"example_contest_bot","https://example.invalid/profile",
-                      role,now=lambda:clock,delivery=True)
+                      role,now=lambda:clock,delivery=True,channels={-100:{1}})
         try:
             await bridge.stage(7,1,d)
             ids=await bridge.post(7,1)
@@ -133,7 +133,7 @@ async def rehearse(config=None):
             site.changed.add(112)
             if d["groups"]:
                 bot.left.add(111)
-            clock=d["end"]+1
+            clock=d["end"]+11
             site.fail=True
             if await bridge.finish(7,1)!="blocked" or await store.result(7) is not None:
                 raise RuntimeError("Ошибка проверки при сбое COINT")

@@ -6,7 +6,7 @@ import logging
 from telegram import Update
 from telegram.ext import Application
 
-from app.handlers.registration import post_init, post_shutdown, register_handlers
+from app.handlers.registration import post_init, post_shutdown, post_stop, register_handlers
 from config import settings
 from logging_config import setup_logging
 
@@ -22,6 +22,7 @@ def main() -> None:
         .connection_pool_size(8)
         .get_updates_connection_pool_size(8)
         .post_init(post_init)
+        .post_stop(post_stop)
         .post_shutdown(post_shutdown)
         .build()
     )

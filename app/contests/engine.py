@@ -3,6 +3,7 @@ import asyncio
 import time
 from collections import Counter
 
+from app.contests.work import received
 from app.contests import bonuses
 from app.contests import rules
 from app.contests.coint_api import CointTemporaryError
@@ -32,6 +33,9 @@ class Engine:
         self.timeout = timeout
         self.limit = asyncio.Semaphore(concurrency)
         self._running = set()
+        self.ready = None
+        self.changed = set()
+        self.joining = Counter()
 
     async def resolve(self, code):
         return await self.store.resolve(code)
@@ -76,10 +80,22 @@ class Engine:
         return {"status":"registered", "ticket":entry["ticket"], "code":code}
 
     async def join(self, run, uid, code=None):
+        at = received.get()
+        if at is None:
+            at = self.now()
+        self.joining[run] += 1
+        try:
+            return await self._join(run, uid, code, at)
+        finally:
+            self.joining[run] -= 1
+            if not self.joining[run]:
+                del self.joining[run]
+
+    async def _join(self, run, uid, code, at):
         d = await self.store.load(run)
         if not d:
             return {"status":"unknown"}
-        if not d["start"] <= self.now() < d["end"]:
+        if not d["start"] <= at < d["end"]:
             return {"status":"closed"}
         try:
             async with self.limit, asyncio.timeout(self.timeout):
@@ -91,7 +107,7 @@ class Engine:
                     return {"status":"subscribe","groups":missing}
         except Exception:
             return {"status":"retry"}
-        number = await self.store.register(run,uid,account["playerId"],int(self.now()),
+        number = await self.store.register(run,uid,account["playerId"],int(at),
                                            code if invites(d) else None)
         if type(number) is not int:
             return {"status":number}
@@ -139,11 +155,14 @@ class Engine:
         if run in self._running:
             return "busy"
         self._running.add(run)
+        self.changed.discard(run)
         try:
             d = await self.store.load(run)
             if not d or self.now() < d["end"] or await self.store.result(run) is not None:
                 return "skipped"
             validate(d)
+            if self.joining[run] or (self.ready and not self.ready(run, d)):
+                return "blocked"
             rows = await self.store.entries(run)
             # Do not hold database locks while contacting providers.
             checked = {}
@@ -175,10 +194,21 @@ class Engine:
             now = int(self.now())
             result = dict(winners=winners,details=details,closed_at=now,
                           nicknames={str(n):names[str(n)] for n in winners if str(n) in names})
-            saved = await self.store.save(run,actor,now,rows,result)
+
+            def complete():
+                return (run not in self.changed and not self.joining[run]
+                        and (not self.ready or self.ready(run, d)))
+
+            if not complete():
+                return "blocked"
+            if self.ready:
+                saved = await self.store.save(run, actor, now, rows, result, guard=complete)
+            else:
+                saved = await self.store.save(run, actor, now, rows, result)
             return "finished" if saved else "skipped"
         finally:
             self._running.discard(run)
+            self.changed.discard(run)
 
     async def tick(self):
         events = {}
