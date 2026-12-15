@@ -11,6 +11,44 @@ from app.contests.bridge import install_players
 
 @skipUnless(find_spec("telegram"), "requires python-telegram-bot and host dependencies")
 class Dispatch(IsolatedAsyncioTestCase):
+    async def test_lifecycle_and_shutdown_before_http_close(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from telegram.ext import Application
+        from app.contests import bootstrap
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "contest.sqlite"
+            app = Application.builder().token("500:offline").build()
+            db = NS(pool=NS(fetchval=AsyncMock()))
+            cfg = NS(CONTESTS_ENABLED=False, CONTESTS_AUTO_DRAW=False,
+                     CONTESTS_ENDPOINT="https://example.invalid/lookup",
+                     CONTESTS_ACCOUNT_URL="https://example.invalid/profile",
+                     CONTESTS_ORGANIZERS="1", CONTESTS_STATE_PATH=str(path),
+                     CONTESTS_TOKEN=NS(get_secret_value=lambda: "x" * 40),
+                     CONTESTS_SITE_FACTS="age", CONTESTS_PUBLICATION_ENABLED=False)
+            await bootstrap.start(app, db, cfg, "local_bot")
+            db.pool.fetchval.assert_not_awaited()
+            self.assertFalse(path.exists())
+            cfg.CONTESTS_ENABLED = True
+            await bootstrap.start(app, db, cfg, "local_bot")
+            runtime, session = app.bot_data[bootstrap.KEY]
+            closed = []
+
+            async def waiting():
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    closed.append(session.closed)
+                    runtime.bridge.db.execute("SELECT 1")
+
+            runtime.bridge.work.submit(1, "link", 1, waiting)
+            await asyncio.sleep(0)
+            await bootstrap.stop(app)
+            self.assertEqual(closed, [False])
+            self.assertTrue(session.closed)
+            self.assertFalse(runtime.bridge.work.active)
+
     async def test_captcha_timer_callback_and_group_while_site_is_slow(self):
         from telegram import Update, User
         from telegram.ext import Application, ExtBot
