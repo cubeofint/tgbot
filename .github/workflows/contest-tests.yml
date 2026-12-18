@@ -1,0 +1,53 @@
+name: Contest integration tests
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "app/contests/**"
+      - "app/handlers/registration.py"
+      - "tests/**"
+      - "bot.py"
+      - "config.py"
+      - "requirements*.txt"
+      - ".github/workflows/contest-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: local_fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - name: Test with local PostgreSQL and simulated providers
+        env:
+          BOT_TOKEN: "500:offline"
+          ADMIN_ID: "1"
+          LOGS_CHANNEL_ID: "-10001"
+          CONTESTS_TEST_PG_DSN: "postgresql://postgres:local_fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres"
+        shell: bash
+        run: |
+          python -B -m pytest -q -rs
+          python -B -m app.contests.rehearsal
+          # Repeat with fresh processes and fresh PostgreSQL databases.
+          for attempt in 1 2 3; do
+            echo "Concurrency pass $attempt"
+            python -B -m pytest -q -rs tests/contests/test_{pr1_recheck,pg_recheck,panel_queue,receipts}.py
+          done

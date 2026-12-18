@@ -27,6 +27,7 @@ services:
       DB_PORT: 5432
     volumes:
       - ./logs:/app/logs
+      - contestdata:/app/contest-state
     restart: unless-stopped
     # Expose internal API only when API_ENABLED=true
     ports:
@@ -34,3 +35,4 @@ services:
 
 volumes:
   pgdata:
+  contestdata:

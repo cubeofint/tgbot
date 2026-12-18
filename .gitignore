@@ -50,3 +50,7 @@ htmlcov/
 *.old
 temp/
 tmp/
+contest-state/
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
