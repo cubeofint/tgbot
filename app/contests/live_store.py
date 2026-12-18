@@ -56,6 +56,14 @@ class LocalStore:
         row = self.db.execute("SELECT config FROM live_runs WHERE run=?", (run,)).fetchone()
         return json.loads(row["config"]) if row else None
 
+    async def owner(self, run: int) -> int | None:
+        row = self.db.execute("SELECT actor FROM live_runs WHERE run=?", (run,)).fetchone()
+        return row["actor"] if row else None
+
+    async def paused(self, run: int) -> bool | None:
+        row = self.db.execute("SELECT paused FROM live_runs WHERE run=?", (run,)).fetchone()
+        return bool(row["paused"]) if row else None
+
     def _active(self, run):
         return self.db.execute("""
             SELECT actor, config FROM live_runs
@@ -107,10 +115,10 @@ class LocalStore:
                 return False
             self.db.execute("UPDATE live_runs SET results=? WHERE run=?",
                             (json.dumps(results), run))
-        # No await between the local commit and the cutoff. Release the SQLite
-        # writer before using the journal connection to the same file.
-        if seal:
-            seal()
+            # The journal can share this file. Pass our writer so the cutoff and
+            # draw commit together and no second writer blocks on our own lock.
+            if seal:
+                seal(self.db)
         return True
 
     async def result(self, run):

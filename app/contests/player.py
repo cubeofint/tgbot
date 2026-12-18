@@ -1,6 +1,8 @@
 """Telegram player replies. The caller owns delivery and callback acknowledgement."""
 import re
 
+from app.contests.engine import Engine
+
 
 _RUN = r"[1-9][0-9]{0,18}"
 _CODE = r"[A-Za-z0-9_-]{24}"
@@ -69,6 +71,10 @@ class PlayerRouter:
             code = payload[7:] if payload.startswith("co_ref_") else None
             run = await self.engine.resolve(code) if code else int(payload[3:])
             if run is None:
+                if isinstance(self.engine, Engine) and self.engine.intake is not None:
+                    intent = self.engine.intake.get(uid, payload)
+                    if intent:
+                        self.engine.intake.done(intent)
                 return _reply(cid, _MESSAGES["unknown"])
             if run > 2**63 - 1:
                 return None
@@ -90,5 +96,7 @@ class PlayerRouter:
             groups = "\n".join(result["groups"])
             return _reply(cid, f"Подпишись и повтори проверку.\n\n{groups}", retry)
         if status == "retry":
+            if not ticket and isinstance(self.engine, Engine) and self.engine.intake is not None:
+                return _reply(cid, "Заявка сохранена. Проверка временно недоступна, повторю автоматически.", retry)
             return _reply(cid, "Проверка временно недоступна. Попробуй позже.", retry)
         return _reply(cid, _MESSAGES.get(status, _MESSAGES["unknown"]))

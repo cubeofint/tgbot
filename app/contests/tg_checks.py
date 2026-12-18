@@ -90,7 +90,8 @@ class TelegramChecks:
         if type(linked) is not int or linked >= 0 or linked == channel.id:
             raise _CheckError("Нет привязанной группы обсуждения")
         group = await self._read(self.bot.get_chat, chat_id=linked)
-        if group.id != linked or group.type != "supergroup" or group.linked_chat_id != channel.id:
+        if (type(group.id) is not int or group.id != linked or group.type != "supergroup"
+                or type(group.linked_chat_id) is not int or group.linked_chat_id != channel.id):
             raise _CheckError("Связь группы с каналом не подтверждена")
         await self._admin(linked)
         return channel.id, linked

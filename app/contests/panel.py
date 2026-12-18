@@ -178,7 +178,7 @@ class Panel:
             lines.append(f"Итоги — {self.delivery_status(run, 'results')}")
         return "\n".join(lines)
 
-    async def dispatch_async(self, actor, role, text="", callback="", photo=None):
+    async def dispatch_async(self, actor, role, text="", callback="", photo=None, *, refresh_role=None):
         # Validate and consume the callback before I/O, without holding a SQLite transaction.
         view = self.dispatch(actor, role, text, callback, photo)
         if not view or "live_page" not in view:
@@ -197,11 +197,21 @@ class Panel:
                 nav.append(("Дальше", f"runs.{page+1}"))
         except Exception:
             body = "Не удалось загрузить конкурсы. Проверь доступность базы и повтори запрос."
+        # A long read can outlive the operator's permissions. Do not retain
+        # the generated page or its buttons if the role can no longer be verified.
+        if refresh_role is not None:
+            try:
+                role = await asyncio.wait_for(refresh_role(actor), 3)
+            except Exception:
+                role = None
         with self.write():
             row = self.db.execute("SELECT state FROM sessions WHERE actor=?", (actor,)).fetchone()
             state = json.loads(row[0]) if row else {}
             if state.get("nonce") != view["nonce"]:
                 return {"text": STALE, "rows": []}
+            if role not in ("owner", "staff", "organizer"):
+                self.db.execute("DELETE FROM sessions WHERE actor=?", (actor,))
+                return {"text": ACCESS, "rows": []}
             rows = ([nav] if nav else []) + [[("Обновить", f"runs.{page}")], [("Главное меню", "home")]]
             return self.save_view(actor, state, body, rows)
 

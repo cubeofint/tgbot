@@ -39,6 +39,7 @@ class Engine:
         self.on_seal = None
         self.on_uncertain_commit = None
         self.joining = Counter()
+        self.intake = None
 
     async def resolve(self, code):
         return await self.store.resolve(code)
@@ -86,20 +87,38 @@ class Engine:
         at = received.get()
         if at is None:
             at = self.now()
+        intent = None
+        if self.intake is not None:
+            payload = "co_ref_" + code if code else f"co_{run}"
+            intent = self.intake.accept(uid, payload, run, at)
+            at = intent.at
         self.joining[run] += 1
         try:
-            return await self._join(run, uid, code, at)
+            try:
+                result = await self._join(run, uid, code, at, recovering=bool(intent and intent.attempts))
+            except BaseException:
+                if intent:
+                    self.intake.defer(intent)
+                raise
+            if intent:
+                if result["status"] == "retry":
+                    self.intake.defer(intent)
+                else:
+                    self.intake.done(intent)
+            return result
         finally:
             self.joining[run] -= 1
             if not self.joining[run]:
                 del self.joining[run]
 
-    async def _join(self, run, uid, code, at):
+    async def _join(self, run, uid, code, at, *, recovering=False):
         d = await self.store.load(run)
         if not d:
             return {"status":"unknown"}
         if not d["start"] <= at < d["end"]:
             return {"status":"closed"}
+        if self.intake is not None and await self.store.paused(run):
+            return {"status": "retry" if recovering else "closed"}
         try:
             async with self.limit, asyncio.timeout(self.timeout):
                 account = await self.identity(uid)
@@ -113,6 +132,8 @@ class Engine:
         number = await self.store.register(run,uid,account["playerId"],int(at),
                                            code if invites(d) else None)
         if type(number) is not int:
+            if number == "closed" and self.intake is not None and await self.store.paused(run):
+                return {"status": "retry"}
             return {"status":number}
         return await self.ticket(run,uid)
 
@@ -204,10 +225,13 @@ class Engine:
 
             if not complete():
                 return "blocked"
-            def seal():
+            def seal(connection=None):
                 # No await between the last guard and stopping evidence intake.
                 if self.on_seal:
-                    self.on_seal(run)
+                    if connection is None:
+                        self.on_seal(run)
+                    else:
+                        self.on_seal(run, connection)
                 self.sealed.add(run)
 
             if self.ready:

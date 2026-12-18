@@ -49,5 +49,5 @@ jobs:
           # Repeat with fresh processes and fresh PostgreSQL databases.
           for attempt in 1 2 3; do
             echo "Concurrency pass $attempt"
-            python -B -m pytest -q -rs tests/contests/test_{pr1_recheck,pg_recheck,panel_queue,receipts}.py
+            python -B -m pytest -q -rs tests/contests/test_{pr1_recheck,pg_recheck,panel_queue,receipts,intake,storage_audit,operator_audit,delivery_audit}.py
           done

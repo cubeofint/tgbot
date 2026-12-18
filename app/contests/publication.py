@@ -14,6 +14,19 @@ def _positive(n):
     return n
 
 
+def _receipt(response, target):
+    """A message id identifies a post only within the channel that sent it."""
+    def field(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    if type(target) is int:
+        chat = field(response, "chat")
+        cid = field(chat, "id")
+        if type(cid) is not int or cid != target or field(chat, "type") != "channel":
+            raise RuntimeError("Cannot confirm Telegram delivery to the selected channel")
+    return _positive(field(response, "message_id"))
+
+
 def _date(value):
     return datetime.fromtimestamp(value, timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M")
 
@@ -88,6 +101,8 @@ class Publisher:
             run INTEGER NOT NULL, kind TEXT NOT NULL, part INTEGER NOT NULL,
             payload TEXT NOT NULL, state TEXT NOT NULL, message_id INTEGER,
             PRIMARY KEY(run,kind,part))""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS publication_receipts
+                           ON publication_queue(message_id) WHERE state='sent'""")
 
     def close(self):
         self.db.close()
@@ -98,11 +113,21 @@ class Publisher:
         if message_id is not None:
             _positive(message_id)
         with self.db:
-            changed = self.db.execute("""UPDATE publication_queue SET state=?, message_id=?
-                WHERE run=? AND kind=? AND part=? AND state='uncertain'""",
-                (state, message_id, run, kind, part)).rowcount
-            if not changed:
+            # Serialize automatic receipts and manual reconciliation across senders.
+            self.db.execute("BEGIN IMMEDIATE")
+            key = (run, kind, part)
+            row = self.db.execute("""SELECT payload FROM publication_queue
+                WHERE run=? AND kind=? AND part=? AND state='uncertain'""", key).fetchone()
+            if not row:
                 raise RuntimeError("No uncertain delivery")
+            target = json.loads(row[0]).get("chat_id")
+            if message_id is not None and type(target) is int:
+                used = self.db.execute("""SELECT payload FROM publication_queue
+                    WHERE state='sent' AND message_id=?""", (message_id,))
+                if any(json.loads(payload).get("chat_id") == target for payload, in used):
+                    raise RuntimeError("Another publication has this channel receipt")
+            self.db.execute("""UPDATE publication_queue SET state=?, message_id=?
+                WHERE run=? AND kind=? AND part=?""", (state, message_id, *key))
 
     async def publish(self, run, config, results=None, *, guard=None, before_last=None):
         if not self.enabled:
@@ -144,7 +169,7 @@ class Publisher:
                     before_last()
                 send = self.bot.send_photo if "photo" in message else self.bot.send_message
                 response = await send(**message)
-                mid = _positive(response["message_id"] if isinstance(response, dict) else response.message_id)
+                mid = _receipt(response, message["chat_id"])
                 self.resolve(*part, message_id=mid)
             ids.append(mid)
         return ids

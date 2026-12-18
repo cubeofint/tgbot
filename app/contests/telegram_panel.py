@@ -50,7 +50,7 @@ async def route(panel, update, resolve_role, keyboard, *, acknowledged=False):
     except Exception:
         await message.reply_text("Не удалось проверить доступ к панели. Попробуй позже.")
         return True
-    view = await panel.dispatch_async(user.id,role,text,data,photo)
+    view = await panel.dispatch_async(user.id,role,text,data,photo,refresh_role=resolve_role)
     if not view:
         return False
     if view["text"] == STALE:
