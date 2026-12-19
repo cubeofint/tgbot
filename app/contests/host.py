@@ -63,6 +63,7 @@ class Runtime:
         install_players(application,self.bridge,self.console)
         self.stop=asyncio.Event()
         self.task=None
+        self.intake_task = asyncio.create_task(self.bridge.retry_loop(self.stop), name="contest-intake")
 
     def start(self):
         if self.task is None:
@@ -70,6 +71,8 @@ class Runtime:
 
     async def close(self):
         self.stop.set()
+        self.intake_task.cancel()
+        await asyncio.gather(self.intake_task, return_exceptions=True)
         try:
             if self.task is not None:
                 self.task.cancel()

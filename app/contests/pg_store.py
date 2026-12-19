@@ -50,6 +50,13 @@ class PgStore:
             "SELECT config::text FROM coint_v3.runs WHERE id=$1", run)
         return None if data is None else json.loads(data)
 
+    async def owner(self, run: int) -> int | None:
+        return await self.pool.fetchval("SELECT actor FROM coint_v3.runs WHERE id=$1", run)
+
+    async def paused(self, run: int) -> bool | None:
+        value = await self.pool.fetchval("SELECT paused FROM coint_v3.runs WHERE id=$1", run)
+        return None if value is None else bool(value)
+
     async def entries(self, run: int) -> list[dict]:
         return await _entries(self.pool, run)
 

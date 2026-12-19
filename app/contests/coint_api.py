@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import re
+import ssl
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -29,6 +30,10 @@ def _unique_object(pairs):
     return obj
 
 
+def _reject_constant(_):
+    raise CointProtocolError("Non-standard JSON number")
+
+
 def _valid_text(value):
     return (isinstance(value, str) and 0 < len(value) <= 128
             and value == value.strip() and value.isprintable())
@@ -38,10 +43,12 @@ def _identity(uid, body):
     if not isinstance(body, bytes) or len(body) > 16384:
         raise CointProtocolError("Invalid response body")
     try:
-        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object,
+                          parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         raise CointProtocolError("Invalid JSON") from None
-    if not isinstance(data, dict) or data.get("telegramId") != uid or "playerId" not in data:
+    if (not isinstance(data, dict) or "error" in data
+            or data.get("telegramId") != uid or "playerId" not in data):
         raise CointProtocolError("Missing or mismatched identity")
     player = data["playerId"]
     verified = data.get("verified")
@@ -87,6 +94,8 @@ class CointClient:
                 self._transport(self._endpoint, headers, {"telegramId": uid}), self._timeout)
         except CointError:
             raise
+        except (ssl.SSLError, ValueError):
+            raise CointProtocolError("Invalid COINT connection or response") from None
         except OSError:
             raise CointTemporaryError("COINT unavailable") from None
         if not isinstance(response, tuple) or len(response) != 2 or type(response[0]) is not int:

@@ -31,7 +31,7 @@ class FixtureBot:
 
     async def send_message(self,**kwargs):
         self.posts.append(kwargs)
-        return NS(message_id=len(self.posts))
+        return NS(message_id=len(self.posts), chat=NS(id=kwargs["chat_id"], type="channel"))
 
     send_photo=send_message
 
